@@ -70,17 +70,16 @@ def open_any(path):
 # iptv-org database: DACH ids by name (for clean ids) and Swiss channels (French/Italian ones are kept)
 # per country, so "Discovery Channel" UK and US keep their own ids
 db_by_key, db_name, swiss_keys = {}, {}, set()
-for r in csv.DictReader(open(f"{ROOT}/data/channels.csv", encoding="utf-8")):
-    cc = r["country"].lower()
-    if cc not in COUNTRIES or r["closed"]:
-        continue
-    for n in [r["name"]] + [a for a in r["alt_names"].split(";") if a.strip()]:
-        k = key(n)
-        if k:
-            db_by_key.setdefault((cc, k), r["id"])
-            db_name.setdefault((cc, k), r["name"])
-            if r["country"] == "CH":
-                swiss_keys.add(k)
+db_rows = [r for r in csv.DictReader(open(f"{ROOT}/data/channels.csv", encoding="utf-8"))
+           if r["country"].lower() in COUNTRIES and not r["closed"]]
+# main names before alternative names: "Nickelodeon" is Nickelodeon.de, not the alt name of "Nick/Comedy Central +1"
+for r, n in [(r, r["name"]) for r in db_rows] + [(r, a) for r in db_rows for a in r["alt_names"].split(";") if a.strip()]:
+    cc, k = r["country"].lower(), key(n)
+    if k:
+        db_by_key.setdefault((cc, k), r["id"])
+        db_name.setdefault((cc, k), r["name"])
+        if r["country"] == "CH":
+            swiss_keys.add(k)
 
 class Chan:
     __slots__ = ("src", "id", "names", "icon", "progs", "langs", "country")
@@ -278,6 +277,10 @@ w.write(f'<?xml version="1.0" encoding="UTF-8"?>\n<tv generator-info-name="nova-
 # Geographic" keeps its name and the British one becomes "National Geographic UK" – NOVA+ matches by name
 # after removing "DE:"/"UK |" prefixes, so equal names in two countries would give one of them the wrong guide.
 DACH = {"de", "at", "ch"}
+# "SAT.1 Austria", "ProSieben Schweiz", "TLC (AT)": the Austrian/Swiss copy of a channel. When such a copy has the same
+# programme as the German channel (same cluster), the German name must stay the channel's name – otherwise NOVA+ shows
+# "SAT.1 Austria" for SAT.1 and matches "DE| SAT 1" to the Austrian copy.
+COUNTRY_MARK = re.compile(r"(?i)\b(austria|österreich|oesterreich|schweiz|suisse|svizzera|switzerland)\b|\((at|ch)\)|\s(at|ch)$")
 def rank(members):
     return min((COUNTRIES.index(c.country) if c.country in COUNTRIES else 99) for c in members)
 records, used_names, used_keys = [], set(), set()
@@ -299,7 +302,11 @@ for members in sorted(clusters.values(), key=lambda m: (min(rank(m), 3 if rank(m
                 mkeys.append(k)
     # database lookup in the channel's country first, then in the countries of the same language (3sat seen
     # by the Austrian guide is still the German 3sat entry)
-    group = [best.country] + [c for c in COUNTRIES if c != best.country and LANG_OF.get(c) == LANG_OF.get(best.country)]
+    # home country: the first one in COUNTRIES among the members (SAT.1 seen by the German and the Austrian guide = de)
+    home = min((c.country for c in members if c.country in COUNTRIES), key=COUNTRIES.index, default=best.country)
+    group = [home] + [c for c in [best.country] + COUNTRIES
+                      if c != home and LANG_OF.get(c) == LANG_OF.get(home)]
+    group = list(dict.fromkeys(group))
     dbk = next(((cc, k) for cc in group for k in mkeys if (cc, k) in db_by_key and db_by_key[(cc, k)] not in out_ids), None)
     def id_key(cid):
         return key(re.sub(r"\.[a-z]{2}\d?$", "", cid.split("@")[0]).replace(".", " "))
@@ -307,6 +314,10 @@ for members in sorted(clusters.values(), key=lambda m: (min(rank(m), 3 if rank(m
     cands = ([own.id] if own else []) + ([db_by_key[dbk]] if dbk else []) + [c.id for c in members]
     cid = next((x for x in cands if x and x not in out_ids), None) or f"{best.id}.{len(out_ids)}"
     pretty = db_name[dbk] if dbk else next((n for n in best.names if not n.isupper()), best.names[0])
+    if home not in ("at", "ch") and COUNTRY_MARK.search(pretty):
+        plain = re.sub(r"\s{2,}", " ", COUNTRY_MARK.sub(" ", pretty)).strip(" -|")
+        if key(plain):
+            pretty = plain
     if best.country not in DACH:
         tag = " " + best.country.upper()
         names = [n + tag if key(n) in used_keys else n for n in names]
